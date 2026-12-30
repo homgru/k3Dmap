@@ -22,12 +22,16 @@ MAX_PAGES = 40  # Daily job stays well below the API's default 1,000-call quota.
 MAX_NEW_GEOCODES = 300  # Nominatim fair-use limit: at most one request per second.
 UA = "k3Dmap-onbid-batch/1.0 (https://github.com/homgru/k3Dmap)"
 REQUEST_TIMEOUT = 60
-REQUEST_ATTEMPTS = 3
+RETRY_DELAYS = (2, 4)  # Seconds between attempts: 3 attempts in total.
+# Onbid drops connections and returns 504 for minutes at a time, so its calls
+# keep trying longer than the per-address Nominatim lookups.
+ONBID_RETRY_DELAYS = (2, 10, 30, 60)
 
 
-def get_json(url, headers=None):
+def get_json(url, headers=None, retry_delays=RETRY_DELAYS):
+    attempts = len(retry_delays) + 1
     request = urllib.request.Request(url, headers={"User-Agent": UA, **(headers or {})})
-    for attempt in range(1, REQUEST_ATTEMPTS + 1):
+    for attempt in range(1, attempts + 1):
         try:
             with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
                 return json.loads(response.read().decode("utf-8"))
@@ -37,28 +41,34 @@ def get_json(url, headers=None):
             # it contains the service key.
             if error.code not in (429, 500, 502, 503, 504):
                 raise RuntimeError(f"데이터 API 요청 실패 (HTTP {error.code})") from None
-            if attempt == REQUEST_ATTEMPTS:
+            if attempt == attempts:
                 raise RuntimeError(
-                    f"데이터 API 일시 오류가 {REQUEST_ATTEMPTS}회 반복됨 (HTTP {error.code})"
+                    f"데이터 API 일시 오류가 {attempts}회 반복됨 (HTTP {error.code})"
                 ) from None
             print(
                 f"데이터 API 일시 오류 (HTTP {error.code}); "
-                f"{attempt}/{REQUEST_ATTEMPTS - 1}회 재시도 대기",
+                f"{attempt}/{attempts - 1}회 재시도 대기",
                 file=sys.stderr,
             )
             error.close()
         except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
-            if attempt == REQUEST_ATTEMPTS:
+            # URLError only wraps the real cause (connect timeout, DNS, refused).
+            # Log the cause's type, never its text, so no URL can leak.
+            cause = getattr(error, "reason", None)
+            name = type(error).__name__
+            if isinstance(cause, BaseException):
+                name += f"/{type(cause).__name__}"
+            if attempt == attempts:
                 raise RuntimeError(
-                    f"데이터 API 연결 실패: {type(error).__name__}, "
-                    f"{REQUEST_ATTEMPTS}회 시도 후 중단"
+                    f"데이터 API 연결 실패: {name}, "
+                    f"{attempts}회 시도 후 중단"
                 ) from None
             print(
-                f"데이터 API 연결이 지연됨 ({type(error).__name__}); "
-                f"{attempt}/{REQUEST_ATTEMPTS - 1}회 재시도 대기",
+                f"데이터 API 연결이 지연됨 ({name}); "
+                f"{attempt}/{attempts - 1}회 재시도 대기",
                 file=sys.stderr,
             )
-        time.sleep(2 ** attempt)
+        time.sleep(retry_delays[attempt - 1])
 
 
 def items_from(payload):
@@ -84,7 +94,9 @@ def fetch_onbid(key, region=None):
         }
         if region:
             params["lctnSdnm"] = region
-        payload = get_json(API + "?" + urllib.parse.urlencode(params))
+        payload = get_json(
+            API + "?" + urllib.parse.urlencode(params), retry_delays=ONBID_RETRY_DELAYS
+        )
         error = payload.get("OpenAPI_ServiceResponse", {}).get("cmmMsgHeader")
         if error:
             raise RuntimeError(f"온비드 API 오류 {error.get('returnReasonCode')}: {error.get('errMsg')}")

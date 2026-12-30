@@ -1,0 +1,42 @@
+name: Refresh Onbid snapshot
+description: Fetch Onbid data and push the GeoJSON snapshot when it changed.
+
+inputs:
+  service-key:
+    description: Onbid API service key
+    required: true
+  region:
+    description: 'Optional 시도 filter; empty means nationwide'
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Fetch Onbid data and update map snapshot
+      env:
+        ONBID_SERVICE_KEY: ${{ inputs.service-key }}
+        ONBID_REGION: ${{ inputs.region }}
+      run: |
+        echo "Onbid region: ${ONBID_REGION:-전체}"
+        if [[ -n "$ONBID_REGION" ]]; then
+          python scripts/update_onbid_auctions.py --region "$ONBID_REGION"
+        else
+          python scripts/update_onbid_auctions.py
+        fi
+      shell: bash
+    - name: Publish changed GeoJSON snapshot
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git add dist/onbid-auctions.geojson data/onbid-geocode-cache.json
+        if git diff --cached --quiet; then
+          echo "No Onbid data changes."
+        else
+          git commit -m "Refresh Onbid auction data"
+          git push
+        fi
+      shell: bash
