@@ -1,62 +1,17 @@
+# Temporary diagnostic on branch diag/onbid-504 only. Reads the Onbid API and prints timings.
 name: Refresh Onbid auction data
-
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/onbid-auctions.yml'
-      - '.github/actions/refresh-onbid/action.yml'
-      - 'scripts/update_onbid_auctions.py'
   workflow_dispatch:
-    inputs:
-      region:
-        description: 'Optional 시도 filter (e.g. 서울특별시)'
-        required: false
-        type: string
-        default: ''
-  schedule:
-    - cron: '17 22 * * *' # 07:17 Asia/Seoul
-
 permissions:
-  contents: write
-
+  contents: read
 concurrency:
-  group: onbid-auction-refresh
-  cancel-in-progress: false
-
-env:
-  ONBID_REGION: ${{ inputs.region || (github.event_name == 'push' && '서울특별시') || '' }}
-
+  group: onbid-504-diagnostic
 jobs:
-  refresh:
+  diagnose:
     runs-on: ubuntu-latest
-    timeout-minutes: 80
-    # A failure here is not final: retry-on-new-runner decides the run's result.
-    continue-on-error: true
-    outputs:
-      ok: ${{ steps.refresh.outcome == 'success' }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - id: refresh
-        uses: ./.github/actions/refresh-onbid
-        with:
-          service-key: ${{ secrets.ONBID_SERVICE_KEY }}
-          region: ${{ env.ONBID_REGION }}
-
-  # Onbid is sometimes unreachable from the very first request. Try once more
-  # later, from a new runner with a different IP address.
-  retry-on-new-runner:
-    needs: refresh
-    if: ${{ !cancelled() && needs.refresh.outputs.ok != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 95
-    steps:
-      - name: Wait before retrying
-        run: sleep 900
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref_name }}
-      - uses: ./.github/actions/refresh-onbid
-        with:
-          service-key: ${{ secrets.ONBID_SERVICE_KEY }}
-          region: ${{ env.ONBID_REGION }}
+      - run: python3 scripts/diagnose_onbid.py
+        env:
+          ONBID_SERVICE_KEY: ${{ secrets.ONBID_SERVICE_KEY }}
