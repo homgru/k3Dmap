@@ -30,7 +30,7 @@ env:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 80
     # A failure here is not final: retry-on-new-runner decides the run's result.
     continue-on-error: true
     outputs:
@@ -49,7 +49,7 @@ jobs:
     needs: refresh
     if: ${{ !cancelled() && needs.refresh.outputs.ok != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 95
     steps:
       - name: Wait before retrying
         run: sleep 900
