@@ -2,6 +2,7 @@
 """Build a cached GeoJSON snapshot from the official Onbid API."""
 import datetime as dt
 import argparse
+import collections
 import json
 import os
 import pathlib
@@ -23,9 +24,14 @@ MAX_NEW_GEOCODES = 300  # Nominatim fair-use limit: at most one request per seco
 UA = "k3Dmap-onbid-batch/1.0 (https://github.com/homgru/k3Dmap)"
 REQUEST_TIMEOUT = 60
 RETRY_DELAYS = (2, 4)  # Seconds between attempts: 3 attempts in total.
-# Onbid drops connections and returns 504 for minutes at a time, so its calls
-# keep trying longer than the per-address Nominatim lookups.
-ONBID_RETRY_DELAYS = (2, 10, 30, 60)
+# Onbid can drop about half of all requests for hours. A failed page goes to the
+# back of the queue, so one bad page never discards the pages already fetched.
+ONBID_TIME_BUDGET = 60 * 60  # Seconds; keep the workflow job timeouts above this.
+ONBID_MAX_WAIT = 60  # Longest pause, reached when failures keep coming in a row.
+
+
+class TransientError(RuntimeError):
+    """The server was unreachable or overloaded; the same request may work later."""
 
 
 def get_json(url, headers=None, retry_delays=RETRY_DELAYS):
@@ -42,7 +48,7 @@ def get_json(url, headers=None, retry_delays=RETRY_DELAYS):
             if error.code not in (429, 500, 502, 503, 504):
                 raise RuntimeError(f"데이터 API 요청 실패 (HTTP {error.code})") from None
             if attempt == attempts:
-                raise RuntimeError(
+                raise TransientError(
                     f"데이터 API 일시 오류가 {attempts}회 반복됨 (HTTP {error.code})"
                 ) from None
             print(
@@ -59,7 +65,7 @@ def get_json(url, headers=None, retry_delays=RETRY_DELAYS):
             if isinstance(cause, BaseException):
                 name += f"/{type(cause).__name__}"
             if attempt == attempts:
-                raise RuntimeError(
+                raise TransientError(
                     f"데이터 API 연결 실패: {name}, "
                     f"{attempts}회 시도 후 중단"
                 ) from None
@@ -79,38 +85,70 @@ def items_from(payload):
     return items or []
 
 
+def fetch_onbid_page(key, page, region=None):
+    """Request one page once and return (items, total row count)."""
+    params = {
+        "serviceKey": key,
+        "pageNo": page,
+        "numOfRows": PAGE_SIZE,
+        "resultType": "json",
+        "prptDivCd": "0007,0010,0005,0002,0003,0006,0008,0011,0013",
+        "bidDivCd": "0001",
+        "pvctTrgtYn": "N",
+        "dspsMthodCd": "0001",
+    }
+    if region:
+        params["lctnSdnm"] = region
+    payload = get_json(API + "?" + urllib.parse.urlencode(params), retry_delays=())
+    error = payload.get("OpenAPI_ServiceResponse", {}).get("cmmMsgHeader")
+    if error:
+        raise RuntimeError(f"온비드 API 오류 {error.get('returnReasonCode')}: {error.get('errMsg')}")
+    response = payload.get("response", payload)
+    header = response.get("header", {})
+    if str(header.get("resultCode", "00")) not in ("00", "03"):
+        raise RuntimeError(f"온비드 API 오류 {header.get('resultCode')}: {header.get('resultMsg')}")
+    return items_from(payload), int(response.get("body", {}).get("totalCount", 0) or 0)
+
+
 def fetch_onbid(key, region=None):
-    found = []
-    for page in range(1, MAX_PAGES + 1):
-        params = {
-            "serviceKey": key,
-            "pageNo": page,
-            "numOfRows": PAGE_SIZE,
-            "resultType": "json",
-            "prptDivCd": "0007,0010,0005,0002,0003,0006,0008,0011,0013",
-            "bidDivCd": "0001",
-            "pvctTrgtYn": "N",
-            "dspsMthodCd": "0001",
-        }
-        if region:
-            params["lctnSdnm"] = region
-        payload = get_json(
-            API + "?" + urllib.parse.urlencode(params), retry_delays=ONBID_RETRY_DELAYS
-        )
-        error = payload.get("OpenAPI_ServiceResponse", {}).get("cmmMsgHeader")
-        if error:
-            raise RuntimeError(f"온비드 API 오류 {error.get('returnReasonCode')}: {error.get('errMsg')}")
-        response = payload.get("response", payload)
-        header = response.get("header", {})
-        if str(header.get("resultCode", "00")) not in ("00", "03"):
-            raise RuntimeError(f"온비드 API 오류 {header.get('resultCode')}: {header.get('resultMsg')}")
-        page_items = items_from(payload)
-        found.extend(page_items)
-        total = int(response.get("body", {}).get("totalCount", 0) or 0)
-        if not page_items or page * PAGE_SIZE >= total:
-            break
+    fetched = {}
+    last_page = MAX_PAGES
+    queue = collections.deque(range(1, MAX_PAGES + 1))
+    deadline = time.monotonic() + ONBID_TIME_BUDGET
+    failures = consecutive = 0
+    while queue:
+        page = queue.popleft()
+        if page > last_page:
+            continue
+        try:
+            items, total = fetch_onbid_page(key, page, region)
+        except TransientError as error:
+            failures += 1
+            consecutive += 1
+            queue.append(page)
+            # Isolated failures get a short pause; only a long streak backs off.
+            wait = min(2 ** max(1, consecutive - 3), ONBID_MAX_WAIT)
+            remaining = sum(1 for number in queue if number <= last_page)
+            if time.monotonic() + wait >= deadline:
+                raise RuntimeError(
+                    f"온비드 수집 시간 {ONBID_TIME_BUDGET // 60}분 초과: "
+                    f"{len(fetched)}페이지 수집, {remaining}페이지 남음, "
+                    f"실패 {failures}회 (마지막: {error})"
+                ) from None
+            print(
+                f"온비드 {page}페이지 실패: {error}; {remaining}페이지 남음, "
+                f"{wait}초 뒤 계속",
+                file=sys.stderr,
+            )
+            time.sleep(wait)
+            continue
+        consecutive = 0
+        fetched[page] = items
+        # An empty page or the reported total marks the end of the list.
+        last_page = min(last_page, page if not items else max(1, -(-total // PAGE_SIZE)))
         time.sleep(0.15)
-    return found
+    print(f"온비드 {len(fetched)}페이지 수집 완료, 일시 실패 {failures}회", flush=True)
+    return [item for page in sorted(fetched) if page <= last_page for item in fetched[page]]
 
 
 def address_of(item):
